@@ -53,7 +53,7 @@ final class Engine {
                 try build.write(to: stampURL, atomically: true, encoding: .utf8)
                 progress("运行时已就绪")
             }
-            let (rc, out) = runNode(["-v"], timeout: 60)
+            let (rc, out, _) = runNode(["-v"], timeout: 60)
             let v = out.trimmingCharacters(in: .whitespacesAndNewlines)
             if rc == 0 && v.hasPrefix("v") { return v }
             return "node 启动失败 rc=\(rc): \(v.prefix(300))"
@@ -134,46 +134,79 @@ final class Engine {
 
     // MARK: - process
 
-    @discardableResult
+    /// posix_spawn-based runner — Foundation.Process 不存在于 iOS SDK。
     private func runNode(_ args: [String], cwd: URL? = nil, timeout: TimeInterval) -> (Int32, String, String) {
-        let p = Process()
-        p.executableURL = nodeURL
-        p.arguments = args
-        if let cwd = cwd { p.currentDirectoryURL = cwd }
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = errPipe
+        var argv: [UnsafeMutablePointer<CChar>?] = [strdup(nodeURL.path)]
+        for a in args { argv.append(strdup(a)) }
+        argv.append(nil)
+
         var env = ProcessInfo.processInfo.environment
         env["HOME"] = homeURL.path
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         env["TMPDIR"] = NSTemporaryDirectory()
         env["LANG"] = "en_US.UTF-8"
         env["NO_COLOR"] = "1"
-        p.environment = env
-        do {
-            try p.run()
-        } catch {
-            return (-1, "", "spawn 失败: \(error.localizedDescription)")
+        var envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") }
+        envp.append(nil)
+
+        var outP = [Int32](repeating: 0, count: 2)
+        var errP = [Int32](repeating: 0, count: 2)
+        guard pipe(&outP) == 0, pipe(&errP) == 0 else {
+            return (-1, "", "pipe 失败 errno=\(errno)")
         }
+
+        var actions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&actions)
+        posix_spawn_file_actions_adddup2(&actions, outP[1], STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&actions, errP[1], STDERR_FILENO)
+        posix_spawn_file_actions_addclose(&actions, outP[0])
+        posix_spawn_file_actions_addclose(&actions, outP[1])
+        posix_spawn_file_actions_addclose(&actions, errP[0])
+        posix_spawn_file_actions_addclose(&actions, errP[1])
+        if let cwd = cwd {
+            posix_spawn_file_actions_addchdir_np(&actions, cwd.path)
+        }
+        var attrs: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attrs)
+
+        var pid: pid_t = 0
+        let sp = posix_spawn(&pid, argv[0], &actions, &attrs, &argv, &envp)
+        posix_spawn_file_actions_destroy(&actions)
+        posix_spawnattr_destroy(&attrs)
+        argv.forEach { free($0) }
+        envp.forEach { free($0) }
+        guard sp == 0 else {
+            close(outP[0]); close(outP[1]); close(errP[0]); close(errP[1])
+            return (-1, "", "posix_spawn 失败 rc=\(sp)")
+        }
+        close(outP[1])
+        close(errP[1])
+
         var killed = false
         let work = DispatchWorkItem {
-            if !killed && p.isRunning {
-                killed = true
-                p.terminate()
+            guard !killed else { return }
+            killed = true
+            kill(pid, SIGTERM)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                kill(pid, SIGKILL)
             }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: work)
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        killed = true
+
+        let oh = FileHandle(fileDescriptor: outP[0], closeOnDealloc: true)
+        let eh = FileHandle(fileDescriptor: errP[0], closeOnDealloc: true)
+        let outData = oh.readDataToEndOfFile()
+        let errData = eh.readDataToEndOfFile()
+
+        var st: Int32 = 0
+        waitpid(pid, &st, 0)
         work.cancel()
+        let code: Int32 = killed ? Int32(-2) : (WIFEXITED(st) ? WEXITSTATUS(st) : Int32(-3))
         let out = String(data: outData, encoding: .utf8) ?? ""
         let err = String(data: errData, encoding: .utf8) ?? ""
         if killed {
-            return (p.terminationStatus, out, err + "\n[超时被终止]")
+            return (code, out, err + "\n[超时被终止]")
         }
-        return (p.terminationStatus, out, err)
+        return (code, out, err)
     }
 }
