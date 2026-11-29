@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   rootfs:
@@ -36,3 +36,11 @@ jobs:
           path: dist/zcode-rootfs.tar.gz
           retention-days: 90
           if-no-files-found: error
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zcode-rootfs-${{ github.run_number }}
+          name: ZCode rootfs ${{ github.run_number }}
+          files: dist/zcode-rootfs.tar.gz
+          body: "Alpine aarch64 rootfs: node24-musl + zcode-community-cli 0.18.0 + fetch_patch。iSH 定制 App 基座复用工件。"
