@@ -44,6 +44,10 @@ for d in "$K"/build/koffi/*/; do
 done
 rm -rf "$K/src" "$K/vendor" "$K/doc" "$K/build/koffi.mk"
 cp -R "$SRC" "$RUNTIME/zcode"
+# drop dangling symlinks left by pruning (e.g. .bin/* -> removed pkgs)
+find "$RUNTIME/zcode" -type l | while IFS= read -r l; do
+  [ -e "$l" ] || rm -f "$l"
+done
 
 echo "== runtime assembled:"
 du -sh "$RUNTIME"/*
