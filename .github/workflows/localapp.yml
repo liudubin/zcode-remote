@@ -39,7 +39,13 @@ jobs:
           xcodebuild -project ZCodeLocal.xcodeproj -scheme ZCodeLocal \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath .build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
-            CURRENT_PROJECT_VERSION=${{ github.run_number }} build 2>&1 | tail -80
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} build > /tmp/build.log 2>&1 || true
+          ec=$(grep -m1 -E "^\*\* BUILD (SUCCEEDED|FAILED)" /tmp/build.log | grep -o SUCCEEDED || true)
+          if [ "$ec" != "SUCCEEDED" ]; then
+            grep -E "error:|fatal error:" /tmp/build.log | head -40
+            tail -60 /tmp/build.log
+            exit 1
+          fi
 
       - name: Sign binary, embed runtime, package IPA + deb
         run: |
