@@ -1,0 +1,179 @@
+import Foundation
+
+struct Msg {
+    var role: String  // "user" | "sys" | "bot"
+    var text: String
+}
+
+final class Engine {
+    static let shared = Engine()
+    var sessionId: String?
+
+    let fm = FileManager.default
+
+    var homeURL: URL {
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("zhome", isDirectory: true)
+    }
+    var projectsURL: URL { homeURL.appendingPathComponent("projects", isDirectory: true) }
+    var runtimeURL: URL { homeURL.appendingPathComponent("runtime", isDirectory: true) }
+    var nodeURL: URL { runtimeURL.appendingPathComponent("node24") }
+    var zcodeEntry: URL { runtimeURL.appendingPathComponent("zcode/dist/zcode.cjs") }
+    var configURL: URL { homeURL.appendingPathComponent("v2/provider_config.json") }
+
+    var hasKey: Bool {
+        guard let d = try? Data(contentsOf: configURL) else { return false }
+        return d.count > 10
+    }
+
+    // MARK: - bootstrap
+
+    /// Copy runtime from bundle to Documents (writable, executable), verify node.
+    /// Returns version string like "v24.9.0" on success, error text otherwise.
+    func bootstrap(progress: @escaping (String) -> Void) -> String {
+        do {
+            try fm.createDirectory(at: projectsURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: homeURL.appendingPathComponent("v2"), withIntermediateDirectories: true)
+            let stampURL = homeURL.appendingPathComponent("runtime.stamp")
+            let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+            var needCopy = true
+            if fm.fileExists(atPath: nodeURL.path),
+               let s = try? String(contentsOf: stampURL, encoding: .utf8), s == build {
+                needCopy = false
+            }
+            if needCopy {
+                progress("复制运行时（首次约 180MB）…")
+                if fm.fileExists(atPath: runtimeURL.path) {
+                    try fm.removeItem(at: runtimeURL)
+                }
+                let src = Bundle.main.bundleURL.appendingPathComponent("runtime", isDirectory: true)
+                guard fm.fileExists(atPath: src.path) else { return "bundle 内缺少 runtime" }
+                try fm.copyItem(at: src, to: runtimeURL)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nodeURL.path)
+                try build.write(to: stampURL, atomically: true, encoding: .utf8)
+                progress("运行时已就绪")
+            }
+            let (rc, out) = runNode(["-v"], timeout: 60)
+            let v = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rc == 0 && v.hasPrefix("v") { return v }
+            return "node 启动失败 rc=\(rc): \(v.prefix(300))"
+        } catch {
+            return "bootstrap 失败: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - chat
+
+    func send(_ text: String, completion: @escaping (String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var args = [self.zcodeEntry.path, "--prompt", text, "--json", "--locale", "zh-CN"]
+            if let sid = self.sessionId {
+                args += ["--resume", sid]
+            }
+            let (rc, out, _) = self.runNode(args, cwd: self.projectsURL, timeout: 900)
+            let (reply, sid) = self.parse(out: out, rc: rc)
+            if let sid = sid { self.sessionId = sid }
+            DispatchQueue.main.async { completion(reply) }
+        }
+    }
+
+    private func parse(out: String, rc: Int32) -> (String, String?) {
+        let t = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let s = t.firstIndex(of: "{"), let e = t.lastIndex(of: "}"), s < e,
+           let data = String(t[s...e]).data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let sid = obj["sessionId"] as? String
+            let resp = obj["response"] as? String
+            if let r = resp, !r.isEmpty {
+                var info = r
+                if let usage = obj["usage"] as? [String: Any] {
+                    let tokens = usage["totalTokens"] as? Int ?? 0
+                    if tokens > 0 { info += "\n\n— \(tokens) tokens" }
+                }
+                return (info, sid)
+            }
+        }
+        // fallback: raw tail with noise filtered
+        var lines = t.components(separatedBy: "\n")
+        lines = lines.filter { !$0.contains("expose") && !$0.contains("ZCode Built-in") }
+        var tail = lines.suffix(24).joined(separator: "\n")
+        if tail.isEmpty { tail = rc == 0 ? "(空输出)" : "退出码 \(rc)" }
+        if tail.count > 1500 { tail = String(tail.suffix(1500)) }
+        return (tail, nil)
+    }
+
+    // MARK: - config
+
+    func writeConfig(key: String, channel: String) throws {
+        let isBig = channel == "bigmodel"
+        let base = isBig ? "https://open.bigmodel.cn/api/paas/v4" : "https://api.z.ai/api/paas/v4"
+        let pid = isBig ? "bigmodel" : "zai"
+        let rule: [String: Any] = [
+            "providerId": pid,
+            "providerName": isBig ? "BigModel API" : "Z.ai API",
+            "config": [
+                "group": "standard-personal",
+                "access": ["type": "api-key", "apiKey": key],
+                "api": ["type": "openai-chat-completions", "baseUrl": base],
+                "personalModelIds": ["glm-4.7", "glm-4.6", "glm-4.5-air"],
+            ],
+        ]
+        let cfg: [String: Any] = [
+            "schemaVersion": 1,
+            "config": [
+                "providerConfigRules": ["providerRules": [rule]],
+                "modelConfigRules": ["providerModelRules": [], "manualProviderModelRules": []],
+                "defaultModelSelection": ["providerId": pid, "modelId": "glm-4.7"],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted])
+        try fm.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: configURL, options: [.atomic])
+    }
+
+    // MARK: - process
+
+    @discardableResult
+    private func runNode(_ args: [String], cwd: URL? = nil, timeout: TimeInterval) -> (Int32, String, String) {
+        let p = Process()
+        p.executableURL = nodeURL
+        p.arguments = args
+        if let cwd = cwd { p.currentDirectoryURL = cwd }
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = homeURL.path
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["TMPDIR"] = NSTemporaryDirectory()
+        env["LANG"] = "en_US.UTF-8"
+        env["NO_COLOR"] = "1"
+        p.environment = env
+        do {
+            try p.run()
+        } catch {
+            return (-1, "", "spawn 失败: \(error.localizedDescription)")
+        }
+        var killed = false
+        let work = DispatchWorkItem {
+            if !killed && p.isRunning {
+                killed = true
+                p.terminate()
+            }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: work)
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        killed = true
+        work.cancel()
+        let out = String(data: outData, encoding: .utf8) ?? ""
+        let err = String(data: errData, encoding: .utf8) ?? ""
+        if killed {
+            return (p.terminationStatus, out, err + "\n[超时被终止]")
+        }
+        return (p.terminationStatus, out, err)
+    }
+}

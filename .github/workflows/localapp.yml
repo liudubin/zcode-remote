@@ -1,0 +1,68 @@
+name: Build ZCodeLocal
+
+on:
+  push:
+    branches:
+      - zcode-local
+    paths:
+      - "localapp/**"
+      - ".github/workflows/localapp.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install tools
+        run: brew install xcodegen ldid || true
+
+      - name: Assemble embedded runtime (patched node24 + zcode CLI)
+        run: bash localapp/tools/assemble_runtime.sh localapp/runtime
+
+      - name: Generate Xcode project
+        run: cd localapp && xcodegen generate
+
+      - name: Build unsigned device app
+        run: |
+          cd localapp
+          set -o pipefail
+          xcodebuild -project ZCodeLocal.xcodeproj -scheme ZCodeLocal \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath .build CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} build 2>&1 | tail -80
+
+      - name: Sign binary, embed runtime, package IPA + deb
+        run: |
+          APP=localapp/.build/Build/Products/Release-iphoneos/ZCodeLocal.app
+          VER="0.1.0-${{ github.run_number }}"
+          cp -R localapp/runtime "$APP/runtime"
+          ldid -Slocalapp/tools/entitlements.plist "$APP/ZCodeLocal"
+          rm -rf dist && mkdir -p dist pkg/Payload
+          cp -R "$APP" pkg/Payload/
+          (cd pkg && zip -qry "../dist/ZCodeLocal-${VER}.ipa" Payload)
+          python3 localapp/tools/make_deb_local.py "$APP" dist --version "$VER"
+          du -sh dist/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZCodeLocal
+          path: dist/*
+          retention-days: 30
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zcode-local-${{ github.run_number }}
+          name: ZCodeLocal ${{ github.run_number }}
+          files: dist/*
+          body: "ZCode 本地版：内嵌补丁版 node24 + zcode-community-cli，越狱设备免 VM 直接跑。安装后右上角⚙填 API key。deb 版（/var/jb/Applications）权限最稳，IPA 版需 roothide 类环境。"
