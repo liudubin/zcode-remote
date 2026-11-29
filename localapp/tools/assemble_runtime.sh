@@ -3,7 +3,9 @@
 # Usage: assemble_runtime.sh <output-runtime-dir>
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-RUNTIME="$(cd "$1" && pwd)"
+RUNTIME="$1"
+mkdir -p "$RUNTIME"
+RUNTIME="$(cd "$RUNTIME" && pwd)"
 NODE_VER="24.9.0"
 
 echo "== [1/4] fetch node v${NODE_VER} darwin-arm64"
