@@ -155,7 +155,10 @@ final class Engine {
             return (-1, "", "pipe 失败 errno=\(errno)")
         }
 
-        var pid: pid_t = fork()
+        // fork() is marked unavailable in Swift/iOS SDK — fetch it via dlsym (libc keeps the symbol)
+        typealias ForkFn = @convention(c) () -> pid_t
+        let forkC = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2)!, "fork"), to: ForkFn.self)
+        var pid: pid_t = forkC()
         if pid == 0 {
             // child: async-signal-safe calls only, execve replaces image
             dup2(outP[1], STDOUT_FILENO)
